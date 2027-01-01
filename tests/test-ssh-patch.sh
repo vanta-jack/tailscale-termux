@@ -26,6 +26,12 @@ grep -q "s/(linux && !android)/linux/g" build.sh \
     || fail "SSH gate sed missing from build.sh"
 grep -q 'no .linux && !android. SSH gate found' build.sh \
     || fail "SSH gate step must fail loudly when the gate moves"
+grep -q 'case "linux", "android":' build.sh \
+    || fail "featureknob GOOS patch missing; set --ssh would refuse on android"
+grep -q 'osuser_android_snippet' build.sh \
+    || fail "osuser android patch missing; SSH logins would fail user lookup"
+[ -f patches/osuser_android_snippet.txt ] \
+    || fail "patches/osuser_android_snippet.txt missing"
 echo "ok: SSH gate patch step present and fail-loud"
 
 # 3. The sed transform itself, on representative upstream constraint lines.
