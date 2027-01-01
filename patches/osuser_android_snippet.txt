@@ -1,0 +1,19 @@
+	if runtime.GOOS == "android" {
+		// Termux has no /etc/passwd and no getent, and there is exactly
+		// one user: the app user the daemon already runs as. Map any
+		// policy-approved username (typically "root") onto it, like the
+		// plan9 and Gokrazy cases above, so tailssh can resolve a local
+		// user and a login shell.
+		shell := os.Getenv("SHELL")
+		if shell == "" {
+			shell = "/data/data/com.termux/files/usr/bin/bash"
+		}
+		return &user.User{
+			Uid:      strconv.Itoa(os.Getuid()),
+			Gid:      strconv.Itoa(os.Getgid()),
+			Username: usernameOrUID,
+			Name:     usernameOrUID,
+			HomeDir:  os.Getenv("HOME"),
+		}, shell, nil
+	}
+
