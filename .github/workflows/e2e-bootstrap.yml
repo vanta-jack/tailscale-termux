@@ -1,0 +1,205 @@
+# End-to-end fresh-Termux bootstrap test.
+#
+# Proves the exact claim of this fork: on a fresh Termux (here: a fresh
+# termux/termux-docker:aarch64 container on a native ARM runner), the
+# bootstrap one-liner installs the package, joins the tailnet with
+# Tailscale SSH on, and a second tailnet node can `ssh root@<node>`
+# with NO pubkey (ACL policy passthrough), landing in the Termux shell.
+#
+# Secrets: the Tailscale auth key is NOT a repo secret. Repo secret
+# DOPPLER_TOKEN holds a Doppler *service token* (read-only, scoped to
+# one config); the workflow fetches TS_CI_AUTHKEY from Doppler
+# (project/config below, overridable via workflow_dispatch inputs).
+# The auth key must be ephemeral + reusable, pre-authorized for
+# tag:ci-termux. ACL must allow tag:ci-termux -> tag:ci-termux ssh
+# as root (see README-bootstrap.md).
+#
+# Triggers: manual dispatch + version tags only. Joining the tailnet
+# on every push would be noise.
+
+name: E2E fresh-Termux bootstrap
+
+on:
+  workflow_dispatch:
+    inputs:
+      doppler_project:
+        description: Doppler project holding TS_CI_AUTHKEY
+        required: false
+        default: tailscale-termux
+      doppler_config:
+        description: Doppler config holding TS_CI_AUTHKEY
+        required: false
+        default: ci
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: e2e-bootstrap
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-bootstrap:
+    name: Fresh termux-docker bootstrap + SSH passthrough
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      DOPPLER_PROJECT: ${{ inputs.doppler_project || 'tailscale-termux' }}
+      DOPPLER_CONFIG: ${{ inputs.doppler_config || 'ci' }}
+      SERVER_HOSTNAME: ci-termux-${{ github.run_id }}-${{ github.run_attempt }}
+      CLIENT_HOSTNAME: ci-client-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check DOPPLER_TOKEN repo secret exists
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+        run: |
+          if [ -z "$DOPPLER_TOKEN" ]; then
+            echo "::error::Repo secret DOPPLER_TOKEN is missing. Add a Doppler service token (read-only, scoped to project '$DOPPLER_PROJECT' config '$DOPPLER_CONFIG') as the DOPPLER_TOKEN Actions secret. See README-bootstrap.md."
+            exit 1
+          fi
+          echo "DOPPLER_TOKEN present (value not shown)."
+
+      - name: Install Doppler CLI
+        uses: dopplerhq/cli-action@v4
+
+      - name: Fetch TS_CI_AUTHKEY from Doppler
+        env:
+          DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
+        run: |
+          set -uo pipefail
+          umask 077
+          if ! KEY="$(doppler secrets get TS_CI_AUTHKEY --plain \
+                --project "$DOPPLER_PROJECT" --config "$DOPPLER_CONFIG" 2>/tmp/doppler-err)"; then
+            echo "::error::Could not fetch TS_CI_AUTHKEY from Doppler project '$DOPPLER_PROJECT' config '$DOPPLER_CONFIG'. Check: secret TS_CI_AUTHKEY exists there, and DOPPLER_TOKEN is a service token for that exact config. Doppler said:"
+            cat /tmp/doppler-err
+            exit 1
+          fi
+          if [ -z "$KEY" ]; then
+            echo "::error::TS_CI_AUTHKEY in Doppler project '$DOPPLER_PROJECT' config '$DOPPLER_CONFIG' is empty. Set it to an ephemeral, reusable Tailscale auth key pre-authorized for tag:ci-termux."
+            exit 1
+          fi
+          echo "::add-mask::$KEY"
+          printf '%s' "$KEY" > "$RUNNER_TEMP/ts_ci_authkey"
+          printf 'TS_AUTHKEY=%s\n' "$KEY" > "$RUNNER_TEMP/client.env"
+          unset KEY
+          echo "TS_CI_AUTHKEY fetched from Doppler (masked, stored only in runner temp files)."
+
+      - name: Start fresh termux-docker server container
+        run: |
+          set -euo pipefail
+          docker pull termux/termux-docker:aarch64
+          # Auth key enters via a read-only mounted file, never via
+          # docker -e (termux-docker's entrypoint strips env anyway)
+          # and never printed.
+          docker run -d --name ci-server --privileged \
+            -v "$RUNNER_TEMP/ts_ci_authkey:/run/ci-authkey:ro" \
+            termux/termux-docker:aarch64 \
+            bash -c 'sleep infinity'
+          docker exec ci-server bash -c 'echo "container: $(uname -m), user: $(id -un), home: $HOME"'
+
+      - name: Run bootstrap one-liner inside fresh container
+        run: |
+          set -euo pipefail
+          docker exec ci-server bash -c '
+            set -euo pipefail
+            command -v curl >/dev/null 2>&1 || pkg install -y curl
+            export TS_AUTHKEY="$(cat /run/ci-authkey)"
+            curl -fsSL https://raw.githubusercontent.com/vanta-jack/tailscale-termux/feat/ssh-server/bootstrap.sh \
+              | TS_HOSTNAME="'"$SERVER_HOSTNAME"'" TS_TAGS=tag:ci-termux bash
+            unset TS_AUTHKEY
+          '
+
+      - name: Assert server node state (status, RunSSH, address)
+        id: server
+        run: |
+          set -euo pipefail
+          docker exec ci-server bash -c 'tailscale-cli status'
+          if docker exec ci-server bash -c 'tailscale-cli debug prefs' | grep -qi '"RunSSH": *true'; then
+            echo "RunSSH: true confirmed"
+          else
+            echo "::error::RunSSH is not true on the bootstrapped node"
+            docker exec ci-server bash -c 'tailscale-cli debug prefs | grep -i ssh' || true
+            exit 1
+          fi
+          docker exec ci-server bash -c 'tailscale-cli status --json' > "$RUNNER_TEMP/server-status.json"
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          with open(os.path.join(os.environ["RUNNER_TEMP"], "server-status.json")) as f:
+              status = json.load(f)
+          self_node = status["Self"]
+          dns = (self_node.get("DNSName") or "").rstrip(".")
+          ips = self_node.get("TailscaleIPs") or []
+          print(f"dns_name={dns}")
+          print(f"tailnet_ip={ips[0] if ips else ''}")
+          PY
+          echo "Server MagicDNS / IP captured to step outputs."
+
+      - name: Start client node (stock tailscale, userspace networking)
+        run: |
+          set -euo pipefail
+          docker pull tailscale/tailscale:latest
+          # containerboot: TS_USERSPACE defaults true (no TUN needed);
+          # TS_EXTRA_ARGS advertises the same CI tag. Auth key via
+          # env-file in runner temp, never on the command line.
+          {
+            echo "TS_HOSTNAME=$CLIENT_HOSTNAME"
+            echo "TS_USERSPACE=true"
+            echo "TS_EXTRA_ARGS=--advertise-tags=tag:ci-termux"
+            echo "TS_STATE_DIR=/tmp/tailscale-state"
+          } >> "$RUNNER_TEMP/client.env"
+          docker run -d --name ci-client \
+            --env-file "$RUNNER_TEMP/client.env" \
+            tailscale/tailscale:latest
+          for i in $(seq 1 30); do
+            if docker exec ci-client tailscale status >/dev/null 2>&1; then
+              echo "client node up after ${i} tries"
+              docker exec ci-client tailscale status || true
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::client node never came up; container logs:"
+          docker logs ci-client || true
+          exit 1
+
+      - name: SSH root@server with no pubkey (passthrough assertion)
+        env:
+          SERVER_DNS: ${{ steps.server.outputs.dns_name }}
+          SERVER_IP: ${{ steps.server.outputs.tailnet_ip }}
+        run: |
+          set -uo pipefail
+          TARGET="${SERVER_DNS:-$SERVER_IP}"
+          if [ -z "$TARGET" ]; then
+            echo "::error::No server MagicDNS name or tailnet IP captured"
+            exit 1
+          fi
+          echo "SSH target: root@$TARGET (no pubkey, policy passthrough)"
+          MARKER="E2E_BOOTSTRAP_OK"
+          for i in $(seq 1 12); do
+            OUT="$(timeout 20 docker exec ci-client tailscale ssh \
+              -o StrictHostKeyChecking=no -o BatchMode=yes \
+              "root@$TARGET" \
+              "echo $MARKER; id; pwd; uname -a" 2>&1)" && RC=0 || RC=$?
+            echo "attempt $i (rc=$RC):"
+            echo "$OUT"
+            if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -q "$MARKER"; then
+              echo "SSH passthrough proven: landed in Termux shell as root-mapped app user, no pubkey."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::SSH passthrough failed after retries. If it asked for a key/password or was denied, the ACL ssh rule is missing: tag:ci-termux must be allowed to ssh to tag:ci-termux as root (check action). See README-bootstrap.md."
+          exit 1
+
+      - name: Cleanup (logout nodes, remove containers, shred key files)
+        if: always()
+        run: |
+          docker exec ci-server bash -c 'tailscale-cli logout' >/dev/null 2>&1 || true
+          docker exec ci-client tailscale logout >/dev/null 2>&1 || true
+          docker rm -f ci-server ci-client >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/ts_ci_authkey" "$RUNNER_TEMP/client.env" \
+                "$RUNNER_TEMP/server-status.json" /tmp/doppler-err
+          echo "cleanup done (ephemeral nodes also auto-expire)"
