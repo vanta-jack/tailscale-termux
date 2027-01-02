@@ -48,7 +48,7 @@ jobs:
             bash -c '
               set -euo pipefail
               echo "container uname: $(uname -m)"
-              pkg update -y
+              for i in 1 2 3; do pkg update -y && break; sleep 10; done
               pkg install -y golang clang git wget tar coreutils curl python dpkg xz-utils grep sed gawk findutils termux-tools
               go version
               termux-fix-shebang ./build.sh ./build_deb.sh
