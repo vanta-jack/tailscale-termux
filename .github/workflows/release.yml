@@ -42,6 +42,7 @@ jobs:
           echo "runner uname: $(uname -m)"
           echo "TS_VERSION=$TS_VERSION"
           chmod -R a+rwX .
+          chmod +x ./build.sh ./build_deb.sh
           docker run --rm --privileged \
             -v "$PWD:/work" -w /work \
             -e TS_VERSION="$TS_VERSION" \
@@ -52,7 +53,6 @@ jobs:
               pkg update -y
               pkg install -y golang clang git wget tar coreutils curl python dpkg xz-utils grep sed gawk findutils termux-tools
               go version
-              chmod +x ./build_deb.sh ./build.sh
               ./build_deb.sh aarch64
               bash tests/test-ssh-patch.sh
               ls -la dist/
