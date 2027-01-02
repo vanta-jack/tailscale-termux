@@ -2,7 +2,7 @@ name: Tests
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/ssh-server]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -25,23 +25,32 @@ jobs:
         run: bash tests/test-ssh-patch.sh
 
   build-aarch64:
-    name: Build aarch64 (SSH server in binary)
-    runs-on: ubuntu-latest
+    name: Build aarch64 (ARM runner + termux-docker)
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      # build.sh takes the Go version from tailscale's go.mod and builds a
-      # patched toolchain itself; it only needs a host Go to start from.
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: stable
-
-      - name: Build aarch64
-        run: ./build.sh aarch64
-
-      - name: SSH patch tests against the built binary
-        run: bash tests/test-ssh-patch.sh
+      - name: Build aarch64 inside termux-docker (native ARM)
+        env:
+          TS_VERSION: v1.106.8
+        run: |
+          set -euo pipefail
+          echo "runner uname: $(uname -m)"
+          chmod -R a+rwX .
+          docker run --rm --privileged \
+            -v "$PWD:/work" -w /work \
+            -e TS_VERSION="$TS_VERSION" \
+            termux/termux-docker:aarch64 \
+            bash -c '
+              set -euo pipefail
+              echo "container uname: $(uname -m)"
+              pkg update -y
+              pkg install -y golang clang git wget tar coreutils curl python dpkg xz-utils grep sed gawk findutils termux-tools
+              go version
+              chmod +x ./build.sh
+              ./build.sh aarch64
+              bash tests/test-ssh-patch.sh
+            '
