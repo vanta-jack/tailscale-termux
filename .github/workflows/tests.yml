@@ -51,6 +51,7 @@ jobs:
               pkg update -y
               pkg install -y golang clang git wget tar coreutils curl python dpkg xz-utils grep sed gawk findutils termux-tools
               go version
+              termux-fix-shebang ./build.sh ./build_deb.sh
               ./build.sh aarch64
               bash tests/test-ssh-patch.sh
             '
