@@ -11,7 +11,7 @@
 # one config); the workflow fetches TS_CI_AUTHKEY from Doppler
 # (project/config below, overridable via workflow_dispatch inputs).
 # The auth key must be ephemeral + reusable, pre-authorized for
-# tag:ci-termux. ACL must allow tag:ci-termux -> tag:ci-termux ssh
+# tag:ci. ACL must allow tag:ci -> tag:ci ssh
 # as root (see README-bootstrap.md).
 #
 # Triggers: manual dispatch + version tags only. Joining the tailnet
@@ -87,7 +87,7 @@ jobs:
             exit 1
           fi
           if [ -z "$KEY" ]; then
-            echo "::error::TS_CI_AUTHKEY in Doppler project '$DOPPLER_PROJECT' config '$DOPPLER_CONFIG' is empty. Set it to an ephemeral, reusable Tailscale auth key pre-authorized for tag:ci-termux."
+            echo "::error::TS_CI_AUTHKEY in Doppler project '$DOPPLER_PROJECT' config '$DOPPLER_CONFIG' is empty. Set it to an ephemeral, reusable Tailscale auth key pre-authorized for tag:ci."
             exit 1
           fi
           echo "::add-mask::$KEY"
@@ -117,7 +117,7 @@ jobs:
             command -v curl >/dev/null 2>&1 || pkg install -y curl
             export TS_AUTHKEY="$(cat /run/ci-authkey)"
             curl -fsSL https://raw.githubusercontent.com/vanta-jack/tailscale-termux/feat/ssh-server/bootstrap.sh \
-              | TS_HOSTNAME="'"$SERVER_HOSTNAME"'" TS_TAGS=tag:ci-termux bash
+              | TS_HOSTNAME="'"$SERVER_HOSTNAME"'" TS_TAGS=tag:ci bash
             unset TS_AUTHKEY
           '
 
@@ -156,7 +156,7 @@ jobs:
           {
             echo "TS_HOSTNAME=$CLIENT_HOSTNAME"
             echo "TS_USERSPACE=true"
-            echo "TS_EXTRA_ARGS=--advertise-tags=tag:ci-termux"
+            echo "TS_EXTRA_ARGS=--advertise-tags=tag:ci"
             echo "TS_STATE_DIR=/tmp/tailscale-state"
           } >> "$RUNNER_TEMP/client.env"
           docker run -d --name ci-client \
@@ -200,7 +200,7 @@ jobs:
             fi
             sleep 10
           done
-          echo "::error::SSH passthrough failed after retries. If it asked for a key/password or was denied, the ACL ssh rule is missing: tag:ci-termux must be allowed to ssh to tag:ci-termux as root (check action). See README-bootstrap.md."
+          echo "::error::SSH passthrough failed after retries. If it asked for a key/password or was denied, the ACL ssh rule is missing: tag:ci must be allowed to ssh to tag:ci as root (accept action). See README-bootstrap.md."
           exit 1
 
       - name: Cleanup (logout nodes, remove containers, shred key files)
