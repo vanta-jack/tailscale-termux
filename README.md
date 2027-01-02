@@ -341,15 +341,15 @@ The `tailscale` and `tailscaled` binaries are built from Tailscale's BSD-3-Claus
 `.github/workflows/e2e-bootstrap.yml` (manual dispatch + `v*` tags)
 proves the fresh-device path: a fresh `termux/termux-docker:aarch64`
 container on a native ARM runner runs the bootstrap one-liner, joins
-the tailnet as `ci-termux-<run_id>` tagged `tag:ci-termux`, asserts
+the tailnet as `ci-termux-<run_id>` tagged `tag:ci`, asserts
 `RunSSH: true`, and a second tailnet node SSHes in as root with no
 pubkey, asserting it lands in the Termux shell.
 
 Setup (once): ephemeral + reusable Tailscale auth key pre-authorized
-for `tag:ci-termux` → stored in Doppler (project `tailscale-termux`,
+for `tag:ci` → stored in Doppler (project `tailscale-termux`,
 config `ci`, secret `TS_CI_AUTHKEY`; overridable via dispatch inputs)
 → Doppler read-only service token for that config → repo Actions
 secret `DOPPLER_TOKEN`. The raw Tailscale key never goes in GitHub.
-ACL must allow `tag:ci-termux` → `tag:ci-termux` SSH as root
+ACL must allow `tag:ci` → `tag:ci` SSH as root
 (`check` or `accept`), and nothing else for that tag. Missing
 secret/key fails immediately with a message naming what's missing.
