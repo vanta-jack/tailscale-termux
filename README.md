@@ -341,18 +341,26 @@ The `tailscale` and `tailscaled` binaries are built from Tailscale's BSD-3-Claus
 `.github/workflows/e2e-bootstrap.yml` (manual dispatch + `v*` tags)
 proves the fresh-device path: a fresh `termux/termux-docker:aarch64`
 container on a native ARM runner runs the bootstrap one-liner, joins
-the tailnet as `ci-termux-<run_id>` tagged `tag:ci` and asserts
-`RunSSH: true` (Tier 1, hard assertions). A second tailnet node then
-attempts root SSH with no pubkey under whatever ACL currently exists
-(Tier 2, reported only): success proves passthrough under the current
-ACL; denial is reported as "current ACL does not permit
-tag:ci -> tag:ci root SSH" in the job summary and does not fail the
-workflow. No ACL setup is assumed or required.
+the tailnet, and asserts the advertised tags match the configured
+tags and `RunSSH: true` (Tier 1, hard assertions). A second tailnet
+node then attempts root SSH with no pubkey under whatever ACL
+currently exists (Tier 2, reported only): success proves passthrough
+under the current ACL; denial is reported as "current ACL does not
+permit SSH for the configured tags" in the job summary and does not
+fail the workflow. No ACL setup is assumed or required, and no tag
+or hostname is hardcoded in the workflow — all CI config comes from
+Doppler.
 
-Setup (once): ephemeral + reusable Tailscale auth key pre-authorized
-for `tag:ci` → stored in Doppler (project `tailscale-termux`,
-config `ci`, secret `TS_CI_AUTHKEY`; overridable via dispatch inputs)
-→ Doppler read-only service token for that config → repo Actions
+Setup (once): Doppler project `tailscale-termux`, config `ci`
+(overridable via dispatch inputs), with exactly these keys:
+
+| Doppler key | Value |
+|---|---|
+| `TS_AUTHKEY` | Ephemeral + reusable Tailscale auth key, pre-authorized for whatever tags `TS_TAGS` names |
+| `TS_TAGS` | Comma-separated tags to advertise (example: `tag:ci`) |
+| `TS_HOSTNAME_PREFIX` | Hostname prefix (example: `ci-termux`); server hostname is `<prefix>-<run_id>-<attempt>` |
+
+Then: Doppler read-only service token for that config → repo Actions
 secret `DOPPLER_TOKEN`. The raw Tailscale key never goes in GitHub.
-Missing secret/key fails immediately with a message naming what's
-missing.
+Missing `DOPPLER_TOKEN` or any of the three Doppler keys fails
+immediately with a message naming what's missing.
