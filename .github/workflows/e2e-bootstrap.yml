@@ -137,7 +137,7 @@ jobs:
           # pkg refuses to run as root — a real Termux never runs as
           # root either. Stage the auth key for uid 1000, then exec
           # everything as that user.
-          docker exec ci-server bash -c 'cp /run/ci-authkey /tmp/ci-authkey && chown 1000:1000 /tmp/ci-authkey && chmod 600 /tmp/ci-authkey'
+          docker exec ci-server bash -c 'cp /run/ci-authkey /data/data/com.termux/files/home/.ci-authkey && chown 1000:1000 /data/data/com.termux/files/home/.ci-authkey && chmod 600 /data/data/com.termux/files/home/.ci-authkey'
           docker exec -u 1000 -e HOME=/data/data/com.termux/files/home ci-server bash -c 'echo "container: $(uname -m), user: $(id -un), uid: $(id -u), home: $HOME"'
 
       - name: Run bootstrap one-liner inside fresh container
@@ -146,7 +146,7 @@ jobs:
           docker exec -u 1000 -e HOME=/data/data/com.termux/files/home ci-server bash -c '
             set -euo pipefail
             command -v curl >/dev/null 2>&1 || pkg install -y curl
-            export TS_AUTHKEY="$(cat /tmp/ci-authkey)"
+            export TS_AUTHKEY="$(cat /data/data/com.termux/files/home/.ci-authkey)"
             curl -fsSL https://raw.githubusercontent.com/vanta-jack/tailscale-termux/feat/ssh-server/bootstrap.sh \
               | TS_HOSTNAME="'"$SERVER_HOSTNAME"'" TS_TAGS="'"$TS_TAGS"'" bash
             unset TS_AUTHKEY
