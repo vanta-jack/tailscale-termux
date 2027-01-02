@@ -1,16 +1,13 @@
 # Release workflow for vanta-jack/tailscale-termux.
 #
-# Paste into .github/workflows/release.yml on the fork (the GitHub App
-# integration cannot write workflow files, hence the manual paste).
+# aarch64 (the dogfooded arch) builds natively: GitHub ARM64 runner
+# (ubuntu-24.04-arm) + termux/termux-docker:aarch64 container, no
+# emulation. Inside the container Termux's own Go (already carrying
+# Termux's stdlib patches) takes build.sh's on-device path.
+# arm/i686/x86_64 stay cross-compiled on ubuntu-latest with the NDK.
 #
-# Trigger: push a tag like v1.106.8 (or v1.106.8-1 for a fork revision of
-# the same upstream version; build_deb.sh strips the -N suffix for the
-# source download and turns it into package version 1.106.8.N).
-# workflow_dispatch can also build+publish a chosen version without a tag.
-#
-# NOTE: if the fork already has upstream's .github/workflows/build.yml,
-# it also triggers on v* tags and publishes a release. Keep only one of
-# the two tag-triggered release workflows, or they will race.
+# Trigger: push a tag like v1.106.8-3 (fork revision of upstream
+# v1.106.8), or workflow_dispatch with a version.
 name: Release
 
 on:
@@ -20,34 +17,69 @@ on:
   workflow_dispatch:
     inputs:
       ts_version:
-        description: 'Tailscale version to build and release (e.g. v1.106.8)'
+        description: 'Tailscale version to build and release (e.g. v1.106.8-3)'
         required: true
-        default: 'v1.106.8'
+        default: 'v1.106.8-3'
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  build-aarch64:
+    name: Build (aarch64, ARM runner + termux-docker)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Build aarch64 package inside termux-docker (native ARM)
+        env:
+          TS_VERSION: ${{ inputs.ts_version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          echo "runner uname: $(uname -m)"
+          echo "TS_VERSION=$TS_VERSION"
+          chmod -R a+rwX .
+          docker run --rm --privileged \
+            -v "$PWD:/work" -w /work \
+            -e TS_VERSION="$TS_VERSION" \
+            termux/termux-docker:aarch64 \
+            bash -c '
+              set -euo pipefail
+              echo "container uname: $(uname -m)"
+              pkg update -y
+              pkg install -y golang clang git wget tar coreutils curl python dpkg xz-utils grep sed gawk findutils termux-tools
+              go version
+              chmod +x ./build_deb.sh ./build.sh
+              ./build_deb.sh aarch64
+              bash tests/test-ssh-patch.sh
+              ls -la dist/
+            '
+
+      - name: Upload artifacts for aarch64
+        uses: actions/upload-artifact@v7
+        with:
+          name: assets-aarch64
+          path: |
+            dist/*.deb
+            dist/*.pkg.tar.xz
+          if-no-files-found: error
+
+  build-cross:
     name: Build (${{ matrix.arch }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        # build.sh/build_deb.sh support all four; aarch64 is the one
-        # dogfooded on edge-termux-node. Drop arches here if CI time hurts.
-        arch: [aarch64, arm, i686, x86_64]
+        arch: [arm, i686, x86_64]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
-          # Without tags `git describe` falls back to a bare commit hash,
-          # which is not a usable package version.
           fetch-depth: 0
 
-      # Not the Go that builds the release binaries -- build.sh downloads
-      # and patches whatever tailscale's go.mod requires. This host Go
-      # only bootstraps that and generates shell completions.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
@@ -65,9 +97,6 @@ jobs:
             ${{ runner.os }}-go-${{ matrix.arch }}-
             ${{ runner.os }}-go-
 
-      # Go refuses GOOS=android without cgo on arm/386/amd64, so those
-      # need the NDK's C compiler. Runners ship one; fail loudly here
-      # rather than deep inside the build if that ever changes.
       - name: Locate Android NDK
         run: |
           set -euo pipefail
@@ -81,8 +110,6 @@ jobs:
 
       - name: Build package
         env:
-          # Tag push: the tag is the version. Dispatch: the input,
-          # defaulting to v1.106.8 (matches checksums/v1.106.8.sha256).
           TS_VERSION: ${{ inputs.ts_version || github.ref_name }}
         run: |
           set -euo pipefail
@@ -90,10 +117,6 @@ jobs:
           chmod +x ./build_deb.sh ./build.sh
           ./build_deb.sh ${{ matrix.arch }}
           ls -la dist/
-
-      - name: SSH patch tests against the built binary
-        if: matrix.arch == 'aarch64'
-        run: bash tests/test-ssh-patch.sh
 
       - name: Upload artifacts for ${{ matrix.arch }}
         uses: actions/upload-artifact@v7
@@ -106,12 +129,12 @@ jobs:
 
   release:
     name: Publish release
-    needs: build
+    needs: [build-aarch64, build-cross]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all matrix artifacts
+      - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -123,7 +146,6 @@ jobs:
           find artifacts/ -type f \( -name "*.deb" -o -name "*.pkg.tar.xz" \) \
             -exec cp {} release_assets/ \;
           test -n "$(ls release_assets/)" || { echo "::error::no packages built"; exit 1; }
-          # bootstrap.sh refuses to install without a matching entry here.
           ( cd release_assets && sha256sum ./* > SHA256SUMS )
           ls -la release_assets/
           cat release_assets/SHA256SUMS
