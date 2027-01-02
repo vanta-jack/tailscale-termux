@@ -40,6 +40,7 @@ jobs:
           set -euo pipefail
           echo "runner uname: $(uname -m)"
           chmod -R a+rwX .
+          chmod +x ./build.sh ./build_deb.sh
           docker run --rm --privileged \
             -v "$PWD:/work" -w /work \
             -e TS_VERSION="$TS_VERSION" \
@@ -50,7 +51,6 @@ jobs:
               pkg update -y
               pkg install -y golang clang git wget tar coreutils curl python dpkg xz-utils grep sed gawk findutils termux-tools
               go version
-              chmod +x ./build.sh
               ./build.sh aarch64
               bash tests/test-ssh-patch.sh
             '
