@@ -4,18 +4,23 @@
 # termux/termux-docker:aarch64 container on a native ARM runner), the
 # bootstrap one-liner installs the package and joins the tailnet with
 # Tailscale SSH on. Tier 1 (hard assertions): bootstrap completes,
-# node joins with tag:ci, RunSSH: true. Tier 2 (reported, not a
+# node joins with the Doppler-configured tags, RunSSH: true. Tier 2 (reported, not a
 # build failure): a second node attempts `ssh root@<node>` with NO
 # pubkey under whatever ACL currently exists — this workflow assumes
 # nothing about ACL state and requires no ACL setup. Passthrough
 # success or policy denial is recorded in the job summary either way.
 #
-# Secrets: the Tailscale auth key is NOT a repo secret. Repo secret
-# DOPPLER_TOKEN holds a Doppler *service token* (read-only, scoped to
-# one config); the workflow fetches TS_CI_AUTHKEY from Doppler
-# (project/config below, overridable via workflow_dispatch inputs).
-# The auth key must be ephemeral + reusable, pre-authorized for
-# tag:ci.
+# Config: NOTHING tailnet-specific is hardcoded here — no tag, no
+# hostname, no ACL assumption. Repo secret DOPPLER_TOKEN holds a
+# Doppler *service token* (read-only, scoped to one config); the
+# workflow fetches all CI config from Doppler (project/config below,
+# overridable via workflow_dispatch inputs):
+#   TS_AUTHKEY         ephemeral + reusable auth key, pre-authorized
+#                      for whatever tags TS_TAGS names
+#   TS_TAGS            comma-separated tags to advertise (example:
+#                      tag:ci)
+#   TS_HOSTNAME_PREFIX hostname prefix (example: ci-termux); server
+#                      hostname is <prefix>-<run_id>-<attempt>
 #
 # Triggers: manual dispatch + version tags only. Joining the tailnet
 # on every push would be noise.
@@ -26,11 +31,11 @@ on:
   workflow_dispatch:
     inputs:
       doppler_project:
-        description: Doppler project holding TS_CI_AUTHKEY
+        description: Doppler project holding TS_AUTHKEY/TS_TAGS/TS_HOSTNAME_PREFIX
         required: false
         default: tailscale-termux
       doppler_config:
-        description: Doppler config holding TS_CI_AUTHKEY
+        description: Doppler config holding TS_AUTHKEY/TS_TAGS/TS_HOSTNAME_PREFIX
         required: false
         default: ci
   push:
@@ -61,8 +66,6 @@ jobs:
     env:
       DOPPLER_PROJECT: ${{ inputs.doppler_project || 'tailscale-termux' }}
       DOPPLER_CONFIG: ${{ inputs.doppler_config || 'ci' }}
-      SERVER_HOSTNAME: ci-termux-${{ github.run_id }}-${{ github.run_attempt }}
-      CLIENT_HOSTNAME: ci-client-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check DOPPLER_TOKEN repo secret exists
         env:
@@ -77,27 +80,46 @@ jobs:
       - name: Install Doppler CLI
         uses: dopplerhq/cli-action@v4
 
-      - name: Fetch TS_CI_AUTHKEY from Doppler
+      - name: Fetch CI config from Doppler (TS_AUTHKEY, TS_TAGS, TS_HOSTNAME_PREFIX)
         env:
           DOPPLER_TOKEN: ${{ secrets.DOPPLER_TOKEN }}
         run: |
           set -uo pipefail
           umask 077
-          if ! KEY="$(doppler secrets get TS_CI_AUTHKEY --plain \
-                --project "$DOPPLER_PROJECT" --config "$DOPPLER_CONFIG" 2>/tmp/doppler-err)"; then
-            echo "::error::Could not fetch TS_CI_AUTHKEY from Doppler project '$DOPPLER_PROJECT' config '$DOPPLER_CONFIG'. Check: secret TS_CI_AUTHKEY exists there, and DOPPLER_TOKEN is a service token for that exact config. Doppler said:"
-            cat /tmp/doppler-err
-            exit 1
-          fi
-          if [ -z "$KEY" ]; then
-            echo "::error::TS_CI_AUTHKEY in Doppler project '$DOPPLER_PROJECT' config '$DOPPLER_CONFIG' is empty. Set it to an ephemeral, reusable Tailscale auth key pre-authorized for tag:ci."
-            exit 1
-          fi
+          fetch() {
+            local name="$1" val
+            if ! val="$(doppler secrets get "$name" --plain \
+                  --project "$DOPPLER_PROJECT" --config "$DOPPLER_CONFIG" 2>/tmp/doppler-err)"; then
+              echo "::error::Could not fetch $name from Doppler project '$DOPPLER_PROJECT' config '$DOPPLER_CONFIG'. Check: secret $name exists there, and DOPPLER_TOKEN is a service token for that exact config. Doppler said:"
+              cat /tmp/doppler-err
+              exit 1
+            fi
+            if [ -z "$val" ]; then
+              echo "::error::$name in Doppler project '$DOPPLER_PROJECT' config '$DOPPLER_CONFIG' is empty. Required Doppler keys: TS_AUTHKEY, TS_TAGS, TS_HOSTNAME_PREFIX."
+              exit 1
+            fi
+            printf '%s' "$val"
+          }
+          KEY="$(fetch TS_AUTHKEY)" || exit 1
+          TAGS="$(fetch TS_TAGS)" || exit 1
+          PREFIX="$(fetch TS_HOSTNAME_PREFIX)" || exit 1
           echo "::add-mask::$KEY"
-          printf '%s' "$KEY" > "$RUNNER_TEMP/ts_ci_authkey"
+          printf '%s' "$KEY" > "$RUNNER_TEMP/ts_authkey"
           printf 'TS_AUTHKEY=%s\n' "$KEY" > "$RUNNER_TEMP/client.env"
           unset KEY
-          echo "TS_CI_AUTHKEY fetched from Doppler (masked, stored only in runner temp files)."
+          # Tags/hostname prefix are config, not secrets: echo + persist
+          # for later steps via GITHUB_ENV.
+          PREFIX="$(printf '%s' "$PREFIX" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
+          if [ -z "$PREFIX" ]; then
+            echo "::error::TS_HOSTNAME_PREFIX from Doppler sanitizes to empty; use letters/digits/hyphens."
+            exit 1
+          fi
+          {
+            echo "TS_TAGS=$TAGS"
+            echo "SERVER_HOSTNAME=${PREFIX}-${{ github.run_id }}-${{ github.run_attempt }}"
+            echo "CLIENT_HOSTNAME=${PREFIX}-client-${{ github.run_id }}-${{ github.run_attempt }}"
+          } >> "$GITHUB_ENV"
+          echo "CI config from Doppler: TS_TAGS=$TAGS TS_HOSTNAME_PREFIX=$PREFIX (TS_AUTHKEY masked, runner temp only)."
 
       - name: Start fresh termux-docker server container
         run: |
@@ -107,7 +129,7 @@ jobs:
           # docker -e (termux-docker's entrypoint strips env anyway)
           # and never printed.
           docker run -d --name ci-server --privileged \
-            -v "$RUNNER_TEMP/ts_ci_authkey:/run/ci-authkey:ro" \
+            -v "$RUNNER_TEMP/ts_authkey:/run/ci-authkey:ro" \
             termux/termux-docker:aarch64 \
             bash -c 'sleep infinity'
           docker exec ci-server bash -c 'echo "container: $(uname -m), user: $(id -un), home: $HOME"'
@@ -120,7 +142,7 @@ jobs:
             command -v curl >/dev/null 2>&1 || pkg install -y curl
             export TS_AUTHKEY="$(cat /run/ci-authkey)"
             curl -fsSL https://raw.githubusercontent.com/vanta-jack/tailscale-termux/feat/ssh-server/bootstrap.sh \
-              | TS_HOSTNAME="'"$SERVER_HOSTNAME"'" TS_TAGS=tag:ci bash
+              | TS_HOSTNAME="'"$SERVER_HOSTNAME"'" TS_TAGS="'"$TS_TAGS"'" bash
             unset TS_AUTHKEY
           '
 
@@ -149,11 +171,17 @@ jobs:
           print(f"dns_name={dns}")
           print(f"tailnet_ip={ips[0] if ips else ''}")
           PY
-          if ! grep -q '^tags=.*tag:ci' "$GITHUB_OUTPUT"; then
-            echo "::error::Tier 1 failure: server node did not join with tag:ci (see tags= in step outputs)"
+          ACTUAL_TAGS="$(grep '^tags=' "$GITHUB_OUTPUT" | cut -d= -f2-)"
+          if ! python3 -c '
+          import sys
+          want={t.strip() for t in sys.argv[1].split(",") if t.strip()}
+          got={t.strip() for t in sys.argv[2].split(",") if t.strip()}
+          sys.exit(0 if want and want <= got else 1)
+          ' "$TS_TAGS" "$ACTUAL_TAGS"; then
+            echo "::error::Tier 1 failure: server node tags ($ACTUAL_TAGS) do not include configured TS_TAGS ($TS_TAGS)"
             exit 1
           fi
-          echo "Tier 1 passed: bootstrap complete, node joined with tag:ci, RunSSH: true."
+          echo "Tier 1 passed: bootstrap complete, node joined with configured tags ($TS_TAGS), RunSSH: true."
           echo "Server MagicDNS / IP captured to step outputs."
 
       - name: Start client node (stock tailscale, userspace networking)
@@ -161,12 +189,12 @@ jobs:
           set -euo pipefail
           docker pull tailscale/tailscale:latest
           # containerboot: TS_USERSPACE defaults true (no TUN needed);
-          # TS_EXTRA_ARGS advertises the same CI tag. Auth key via
+          # TS_EXTRA_ARGS advertises the Doppler-configured tags. Auth key via
           # env-file in runner temp, never on the command line.
           {
             echo "TS_HOSTNAME=$CLIENT_HOSTNAME"
             echo "TS_USERSPACE=true"
-            echo "TS_EXTRA_ARGS=--advertise-tags=tag:ci"
+            echo "TS_EXTRA_ARGS=--advertise-tags=$TS_TAGS"
             echo "TS_STATE_DIR=/tmp/tailscale-state"
           } >> "$RUNNER_TEMP/client.env"
           docker run -d --name ci-client \
@@ -208,18 +236,18 @@ jobs:
               echo "Tier 2: SSH passthrough proven under current ACL: landed in Termux shell as root-mapped app user, no pubkey."
               {
                 echo "## E2E bootstrap result"
-                echo "- Tier 1 (hard): PASS — bootstrap complete, joined with tag:ci, RunSSH: true"
+                echo "- Tier 1 (hard): PASS — bootstrap complete, joined with configured tags ($TS_TAGS), RunSSH: true"
                 echo "- Tier 2 (SSH passthrough under current ACL): PASS — root SSH with no pubkey landed in the Termux shell"
               } >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             sleep 10
           done
-          echo "::warning::Tier 2: current ACL does not permit tag:ci -> tag:ci root SSH (or node unreachable for SSH). This is information about the current ACL, not a bootstrap failure — Tier 1 passed."
+          echo "::warning::Tier 2: current ACL does not permit SSH for the configured tags (or node unreachable for SSH). This is information about the current ACL, not a bootstrap failure — Tier 1 passed."
           {
             echo "## E2E bootstrap result"
-            echo "- Tier 1 (hard): PASS — bootstrap complete, joined with tag:ci, RunSSH: true"
-            echo "- Tier 2 (SSH passthrough under current ACL): NOT PERMITTED — current ACL does not permit tag:ci -> tag:ci root SSH. Reported only; workflow succeeds on Tier 1."
+            echo "- Tier 1 (hard): PASS — bootstrap complete, joined with configured tags ($TS_TAGS), RunSSH: true"
+            echo "- Tier 2 (SSH passthrough under current ACL): NOT PERMITTED — current ACL does not permit SSH for the configured tags. Reported only; workflow succeeds on Tier 1."
           } >> "$GITHUB_STEP_SUMMARY"
           exit 0
 
@@ -229,6 +257,6 @@ jobs:
           docker exec ci-server bash -c 'tailscale-cli logout' >/dev/null 2>&1 || true
           docker exec ci-client tailscale logout >/dev/null 2>&1 || true
           docker rm -f ci-server ci-client >/dev/null 2>&1 || true
-          rm -f "$RUNNER_TEMP/ts_ci_authkey" "$RUNNER_TEMP/client.env" \
+          rm -f "$RUNNER_TEMP/ts_authkey" "$RUNNER_TEMP/client.env" \
                 "$RUNNER_TEMP/server-status.json" /tmp/doppler-err
           echo "cleanup done (ephemeral nodes also auto-expire)"
