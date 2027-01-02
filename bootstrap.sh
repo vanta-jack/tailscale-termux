@@ -87,10 +87,11 @@ esac
 say "architecture: $ARCH"
 
 # --- 2. Dependencies ---------------------------------------------------------
-# curl/wget/grep: download + parse. termux-services: runit service for the
+# curl/grep: download + parse. (Not wget: a partial pkg upgrade on a
+# stale Termux can leave wget unlinkable against the old openssl.) termux-services: runit service for the
 # daemon (also a package dependency; without it the .deb stays unconfigured).
 # coreutils: sha256sum. zstd: .deb payload decompression on dpkg Termux.
-REQUIREMENTS=("curl:curl" "wget:wget" "grep:grep" "sv:termux-services" "sha256sum:coreutils")
+REQUIREMENTS=("curl:curl" "grep:grep" "sv:termux-services" "sha256sum:coreutils")
 [ "$PKG_FORMAT" = "deb" ] && REQUIREMENTS+=("zstd:zstd")
 
 MISSING=""
@@ -127,7 +128,7 @@ say "release: $TAG  package: $PKG_FILE"
 
 DOWNLOAD_DIR="$HOME/.cache/tailscale-termux"
 mkdir -p "$DOWNLOAD_DIR"
-wget -q --show-progress -O "$DOWNLOAD_DIR/$PKG_FILE" "$BASE_URL/$PKG_FILE" \
+curl -fL --progress-bar -o "$DOWNLOAD_DIR/$PKG_FILE" "$BASE_URL/$PKG_FILE" \
     || { rm -f "$DOWNLOAD_DIR/$PKG_FILE"; die "download failed: $BASE_URL/$PKG_FILE (does release $TAG publish a $ARCH $PKG_FORMAT package?)"; }
 
 say "verifying checksum against SHA256SUMS..."
