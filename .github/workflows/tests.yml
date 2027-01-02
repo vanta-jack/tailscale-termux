@@ -41,12 +41,14 @@ jobs:
           echo "runner uname: $(uname -m)"
           chmod -R a+rwX .
           chmod +x ./build.sh ./build_deb.sh
+          printf 'TS_VERSION=%s\n' "$TS_VERSION" > .ci-env
           docker run --rm --privileged \
             -v "$PWD:/work" -w /work \
-            -e TS_VERSION="$TS_VERSION" -e GOFLAGS=-buildvcs=false \
             termux/termux-docker:aarch64 \
             bash -c '
               set -euo pipefail
+              set -a; . ./.ci-env; set +a
+              export GOFLAGS=-buildvcs=false
               echo "container uname: $(uname -m)"
               for i in 1 2 3; do pkg update -y && break; sleep 10; done
               pkg install -y golang clang git wget tar coreutils curl python dpkg xz-utils grep sed gawk findutils termux-tools
