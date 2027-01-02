@@ -1,0 +1,139 @@
+# Release workflow for vanta-jack/tailscale-termux.
+#
+# Paste into .github/workflows/release.yml on the fork (the GitHub App
+# integration cannot write workflow files, hence the manual paste).
+#
+# Trigger: push a tag like v1.106.8 (or v1.106.8-1 for a fork revision of
+# the same upstream version; build_deb.sh strips the -N suffix for the
+# source download and turns it into package version 1.106.8.N).
+# workflow_dispatch can also build+publish a chosen version without a tag.
+#
+# NOTE: if the fork already has upstream's .github/workflows/build.yml,
+# it also triggers on v* tags and publishes a release. Keep only one of
+# the two tag-triggered release workflows, or they will race.
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      ts_version:
+        description: 'Tailscale version to build and release (e.g. v1.106.8)'
+        required: true
+        default: 'v1.106.8'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # build.sh/build_deb.sh support all four; aarch64 is the one
+        # dogfooded on edge-termux-node. Drop arches here if CI time hurts.
+        arch: [aarch64, arm, i686, x86_64]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          # Without tags `git describe` falls back to a bare commit hash,
+          # which is not a usable package version.
+          fetch-depth: 0
+
+      # Not the Go that builds the release binaries -- build.sh downloads
+      # and patches whatever tailscale's go.mod requires. This host Go
+      # only bootstraps that and generates shell completions.
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+
+      - name: Cache Go build & module caches
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ runner.os }}-go-${{ matrix.arch }}-${{ hashFiles('build.sh', 'build_deb.sh', 'patches/*') }}
+          restore-keys: |
+            ${{ runner.os }}-go-${{ matrix.arch }}-
+            ${{ runner.os }}-go-
+
+      # Go refuses GOOS=android without cgo on arm/386/amd64, so those
+      # need the NDK's C compiler. Runners ship one; fail loudly here
+      # rather than deep inside the build if that ever changes.
+      - name: Locate Android NDK
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "::error::No Android NDK on this runner."
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK"
+
+      - name: Build package
+        env:
+          # Tag push: the tag is the version. Dispatch: the input,
+          # defaulting to v1.106.8 (matches checksums/v1.106.8.sha256).
+          TS_VERSION: ${{ inputs.ts_version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          echo "TS_VERSION=$TS_VERSION"
+          chmod +x ./build_deb.sh ./build.sh
+          ./build_deb.sh ${{ matrix.arch }}
+          ls -la dist/
+
+      - name: SSH patch tests against the built binary
+        if: matrix.arch == 'aarch64'
+        run: bash tests/test-ssh-patch.sh
+
+      - name: Upload artifacts for ${{ matrix.arch }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: assets-${{ matrix.arch }}
+          path: |
+            dist/*.deb
+            dist/*.pkg.tar.xz
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all matrix artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Prepare release assets + SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p release_assets
+          find artifacts/ -type f \( -name "*.deb" -o -name "*.pkg.tar.xz" \) \
+            -exec cp {} release_assets/ \;
+          test -n "$(ls release_assets/)" || { echo "::error::no packages built"; exit 1; }
+          # bootstrap.sh refuses to install without a matching entry here.
+          ( cd release_assets && sha256sum ./* > SHA256SUMS )
+          ls -la release_assets/
+          cat release_assets/SHA256SUMS
+
+      - name: Create release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.ts_version || github.ref_name }}
+          name: ${{ inputs.ts_version || github.ref_name }}
+          files: release_assets/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
