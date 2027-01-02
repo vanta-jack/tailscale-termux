@@ -43,7 +43,7 @@ jobs:
           chmod +x ./build.sh ./build_deb.sh
           docker run --rm --privileged \
             -v "$PWD:/work" -w /work \
-            -e TS_VERSION="$TS_VERSION" \
+            -e TS_VERSION="$TS_VERSION" -e GOFLAGS=-buildvcs=false \
             termux/termux-docker:aarch64 \
             bash -c '
               set -euo pipefail
