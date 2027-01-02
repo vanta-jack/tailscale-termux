@@ -33,6 +33,15 @@ on:
   push:
     tags:
       - "v*"
+    # Self-test when the test or the bootstrap itself changes.
+    # (workflow_dispatch only registers once this file reaches the
+    # default branch; path-filtered push works from any branch.)
+    branches:
+      - feat/ssh-server
+      - main
+    paths:
+      - ".github/workflows/e2e-bootstrap.yml"
+      - "bootstrap.sh"
 
 concurrency:
   group: e2e-bootstrap
