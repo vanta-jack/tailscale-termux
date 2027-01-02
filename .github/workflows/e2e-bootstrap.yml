@@ -132,15 +132,21 @@ jobs:
             -v "$RUNNER_TEMP/ts_authkey:/run/ci-authkey:ro" \
             termux/termux-docker:aarch64 \
             bash -c 'sleep infinity'
-          docker exec ci-server bash -c 'echo "container: $(uname -m), user: $(id -un), home: $HOME"'
+          # docker exec bypasses termux-docker's entrypoint (which drops
+          # to the Termux app user, uid 1000) and defaults to root, but
+          # pkg refuses to run as root — a real Termux never runs as
+          # root either. Stage the auth key for uid 1000, then exec
+          # everything as that user.
+          docker exec ci-server bash -c 'cp /run/ci-authkey /tmp/ci-authkey && chown 1000:1000 /tmp/ci-authkey && chmod 600 /tmp/ci-authkey'
+          docker exec -u 1000 -e HOME=/data/data/com.termux/files/home ci-server bash -c 'echo "container: $(uname -m), user: $(id -un), uid: $(id -u), home: $HOME"'
 
       - name: Run bootstrap one-liner inside fresh container
         run: |
           set -euo pipefail
-          docker exec ci-server bash -c '
+          docker exec -u 1000 -e HOME=/data/data/com.termux/files/home ci-server bash -c '
             set -euo pipefail
             command -v curl >/dev/null 2>&1 || pkg install -y curl
-            export TS_AUTHKEY="$(cat /run/ci-authkey)"
+            export TS_AUTHKEY="$(cat /tmp/ci-authkey)"
             curl -fsSL https://raw.githubusercontent.com/vanta-jack/tailscale-termux/feat/ssh-server/bootstrap.sh \
               | TS_HOSTNAME="'"$SERVER_HOSTNAME"'" TS_TAGS="'"$TS_TAGS"'" bash
             unset TS_AUTHKEY
@@ -150,15 +156,15 @@ jobs:
         id: server
         run: |
           set -euo pipefail
-          docker exec ci-server bash -c 'tailscale-cli status'
-          if docker exec ci-server bash -c 'tailscale-cli debug prefs' | grep -qi '"RunSSH": *true'; then
+          docker exec -u 1000 -e HOME=/data/data/com.termux/files/home ci-server bash -c 'tailscale-cli status'
+          if docker exec -u 1000 -e HOME=/data/data/com.termux/files/home ci-server bash -c 'tailscale-cli debug prefs' | grep -qi '"RunSSH": *true'; then
             echo "RunSSH: true confirmed"
           else
             echo "::error::RunSSH is not true on the bootstrapped node"
-            docker exec ci-server bash -c 'tailscale-cli debug prefs | grep -i ssh' || true
+            docker exec -u 1000 -e HOME=/data/data/com.termux/files/home ci-server bash -c 'tailscale-cli debug prefs | grep -i ssh' || true
             exit 1
           fi
-          docker exec ci-server bash -c 'tailscale-cli status --json' > "$RUNNER_TEMP/server-status.json"
+          docker exec -u 1000 -e HOME=/data/data/com.termux/files/home ci-server bash -c 'tailscale-cli status --json' > "$RUNNER_TEMP/server-status.json"
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           with open(os.path.join(os.environ["RUNNER_TEMP"], "server-status.json")) as f:
@@ -254,7 +260,7 @@ jobs:
       - name: Cleanup (logout nodes, remove containers, shred key files)
         if: always()
         run: |
-          docker exec ci-server bash -c 'tailscale-cli logout' >/dev/null 2>&1 || true
+          docker exec -u 1000 -e HOME=/data/data/com.termux/files/home ci-server bash -c 'tailscale-cli logout' >/dev/null 2>&1 || true
           docker exec ci-client tailscale logout >/dev/null 2>&1 || true
           docker rm -f ci-server ci-client >/dev/null 2>&1 || true
           rm -f "$RUNNER_TEMP/ts_authkey" "$RUNNER_TEMP/client.env" \
