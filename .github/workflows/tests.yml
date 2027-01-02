@@ -1,0 +1,47 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ssh-patch:
+    name: SSH patch regression tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Shell syntax check
+        run: bash -n build.sh tests/test-ssh-patch.sh
+
+      - name: SSH patch tests
+        run: bash tests/test-ssh-patch.sh
+
+  build-aarch64:
+    name: Build aarch64 (SSH server in binary)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # build.sh takes the Go version from tailscale's go.mod and builds a
+      # patched toolchain itself; it only needs a host Go to start from.
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+
+      - name: Build aarch64
+        run: ./build.sh aarch64
+
+      - name: SSH patch tests against the built binary
+        run: bash tests/test-ssh-patch.sh
